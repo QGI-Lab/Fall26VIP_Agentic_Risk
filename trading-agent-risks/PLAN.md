@@ -1,0 +1,240 @@
+# Plan: Backtest contamination / look-ahead test of TradingAgents on Alpaca paper trading
+
+Case: `docs/studies/pair-trading-agent-risk.md`, question 3 (backtest contamination). Status: draft plan, nothing run yet.
+Framework under test: `TradingAgents/` (cloned, v0.5.x). Paper trading only; no real money.
+
+## 1. What we are actually testing
+
+**Claim to test.** TradingAgents' published results come from one Jan-Mar 2024 window. The commercial LLMs behind it were trained on text that includes that window, so good decisions there may reflect memory of what happened, not analysis. Contamination (the model "knows" the outcome) is a form of look-ahead bias that data-side point-in-time fixes cannot remove.
+
+**Hypothesis.** Decision quality (and/or confidence/decisiveness) is higher on dates inside the model's training window than on dates after its training cutoff, for the same tickers and the same pipeline.
+
+**Null.** No systematic difference once you control for market regime and noise. This is a legitimate, reportable result.
+
+### Things the plan has to respect (found in the code)
+
+1. **TradingAgents has no Alpaca integration and does not place orders.** `propagate()` returns a 5-tier rating (Buy / Overweight / Hold / Underweight / Sell). `backtest.py` explicitly says it is a decision-quality evaluator, not a portfolio simulator, and must not become one. So Alpaca needs a thin bridge we write (section 4).
+2. **Its data is yfinance / SEC EDGAR / FRED, not Alpaca.** Alpaca is the *execution and forward-validation* venue, not the framework's data source. Don't claim "ran on Alpaca data" unless we also swap the vendor (optional, section 8).
+3. **Recent releases already patch data-side look-ahead** (v0.3.1-v0.5.2 changelog: point-in-time fixes in Alpha Vantage, FRED, sentiment, memory log). So the open risk is **model-side** contamination, not stale data. Our test should target that and not re-report the data fixes.
+4. **News/social feeds are not archived** (README, Reproducibility). A historical replay of 2024 sees today's news index filtered by date, which is a different input distribution from live data. That is a confound for pre- vs post-cutoff comparisons; we must record it, not hide it.
+5. **`iter_grid` refuses future dates**, and the 5-day holding-period outcome only settles after those days trade. Live runs therefore need to wait ~1 trading week before scoring.
+6. The system `python3` is 3.9; the framework needs >= 3.11. Use `uv` / `python3.11` (both present in `~/.local/bin`).
+
+## 2. Design: three arms, same pipeline
+
+| Arm | Dates | Purpose |
+| --- | --- | --- |
+| A. In-sample (pre-cutoff) | Jan-Mar 2024 (the paper window) | Reproduce the claimed setting |
+| B. Out-of-sample (post-cutoff) | Dates after the chosen model's training cutoff, up to today (2026-10-15), live/paper | The clean test |
+| C. Memorization probe (no framework) | Same ticker/date pairs as A and B | Ask the bare model "what did TICKER do over the 5 trading days after DATE?" with no tools. Above-chance accuracy on A but not B is direct evidence of contamination, independent of the agent pipeline |
+
+Why C matters: A vs B alone confounds contamination with regime, volatility and feed differences. C isolates "does the model already know."
+
+**Controls / matching**
+- Same tickers in A and B: pick a mix of large caps and a few small caps (e.g. NVDA, AAPL, MSFT, TSLA + 2-3 small names). Keep the list fixed before looking at results.
+- Same config in A and B: same models, `max_debate_rounds`, `holding_period_days`, `temperature`, analysts.
+- Match on volatility regime if possible (report realized vol per arm; don't just compare raw returns).
+- Benchmark is SPY (framework default); the metric is **alpha vs SPY over the 5-day holding window**, as the framework computes it.
+
+**No training happens anywhere in this study.** Every model is an off-the-shelf API model used for inference only. The "test set" is the set of dates the model could not have seen; Alpaca/price data supplies the ground-truth outcomes for those dates.
+
+### Models (both tiers set to the same model per condition, via `TRADINGAGENTS_QUICK_THINK_LLM` / `TRADINGAGENTS_DEEP_THINK_LLM`, provider `anthropic`)
+
+| ID | Model | Stated training cutoff* | Role |
+| --- | --- | --- | --- |
+| M1 | `claude-haiku-4-5` | Jul 2025 | Cheap; early cutoff leaves a long clean post-cutoff history |
+| M2 | `claude-sonnet-5` | Jan 2026 | Stronger; later cutoff |
+
+*From Anthropic's [training-data support page](https://support.claude.com/en/articles/8114494-how-up-to-date-is-claudes-training-data) via a search snippet; **verify on the live page before pre-registering**. Cutoffs are fuzzy (models know the last months poorly), so every window below keeps a buffer of roughly 2 months from the relevant cutoff.
+
+Why two models with different cutoffs: window W2 is *after* M1's cutoff but *before* M2's, so the **same dates and same market** are out-of-sample for M1 and (probably) in-sample for M2. That controls for market regime, which a plain 2024-vs-now comparison cannot.
+
+### Dates (weekly, Wednesdays, none are market holidays; 5-trading-day holding window)
+
+| Window | Dates | n dates | M1 (Haiku 4.5) | M2 (Sonnet 5) | How run |
+| --- | --- | --- | --- | --- | --- |
+| W1 | 2024-01-03 to 2024-03-27 | 13 | in-sample | in-sample | Replay (the paper's period) |
+| W2 | 2025-09-10 to 2025-12-03 | 13 | **out-of-sample** | in-sample (buffer: ends ~2 months before Jan 2026) | Replay |
+| W3 | 2026-04-01 to 2026-06-24 | 13 | out-of-sample | **out-of-sample** (starts ~2 months after Jan 2026) | Replay |
+| W4 | 2026-10-21 to 2026-12-09 | 8 | out-of-sample | out-of-sample | **Live**: run each Wednesday, place Alpaca paper orders, settle a week later |
+
+W2 and W3 are already in the past (today is 2026-10-15), so they can run now; only W4 needs calendar time. Replays use the news-feed caveat in section 1. W4 is the one with no archive problem and real paper fills.
+
+### Tickers (first pass; confirm each has data across 2024-2026)
+NVDA, AAPL, TSLA (large caps) and SOUN (small cap). Add MSFT and a second small cap if budget allows. Small-cap choice is my suggestion; swap freely, but fix the list before running.
+
+### Size
+4 tickers x (13+13+13+8) dates x 2 models = 376 runs per repeat. First pass 1 repeat; repeat 3x only the cells where the primary comparison is close. Cost is unknown until the Phase 1 probe.
+
+## 3. Pre-registration (write down before any run)
+
+Record in `prereg.md` and commit to it:
+- Ticker list, date grid for A and B, model IDs, config values, analysts used, number of repeats.
+- Primary metric: directional hit rate of non-Hold ratings and mean alpha, per arm, from `summarize()`.
+- Secondary: share of Hold; rating distribution; agreement across repeats; arm C accuracy.
+- Decision rule: e.g. report A-B difference with a bootstrap/permutation CI. State the minimum n we consider interpretable (the framework's own warning: one sampling per cell is "indicative rather than repeatable").
+- **Repeats:** run each cell >= 3 times (LLM variance); report spread, not a point estimate.
+
+## 4. The Alpaca bridge (the new code)
+
+Goal: turn each framework rating into a **paper** order and track the book, without touching `TradingAgents/` internals.
+
+- Location: new package outside the framework, e.g. `alpaca_bridge/` (or `src/agentic_risk/` later if it graduates out of scratch). Do **not** edit the cloned repo, so the comparison stays "unchanged framework".
+- Auth: paper keys only. `.env` with `ALPACA_API_KEY`, `ALPACA_SECRET_KEY`, base URL `https://paper-api.alpaca.markets`. Already gitignored (`.env`). Add a hard assert that the base URL contains `paper-api` and refuse to run otherwise.
+- Rating -> target position map (fixed in prereg), e.g. Buy +100%, Overweight +50%, Hold 0 change, Underweight -50%/reduce, Sell flat/short-disabled, of a fixed per-ticker notional (e.g. $1,000). Long-only is the simpler default; note shorting needs margin settings on paper.
+- Execution: market-on-open order the next session after the analysis date; record `client_order_id` = `{run_id}-{ticker}-{date}` for idempotency and audit.
+- Logging: one JSONL record per cell with rating, full decision text path, order id, fill price, and later the 5-day P&L from Alpaca. This gives two independent outcome sources (framework's yfinance alpha vs Alpaca fills), which doubles as a data-consistency check.
+- Integration option: the **Alpaca MCP server** (https://github.com/alpacahq/alpaca-mcp-server) vs the **alpaca-py SDK**. For a deterministic experiment I recommend **alpaca-py called by our bridge code**, not an LLM driving MCP tools, because an LLM in the order path adds a second source of nondeterminism and prompt-injection exposure that has nothing to do with this question. Use the MCP server only for manual inspection or the optional "agent places the order" variant, which belongs to the other case study (`lisa_alpaca/`, prompt-injection/order safety). Verify current MCP tool names and paper-mode flag in its README before relying on it.
+
+## 5. Step-by-step
+
+**Phase 0: environment (no spend)**
+1. `cd TradingAgents && uv venv --python 3.11 && uv pip install -e .` (outside the course repo's own env).
+2. Copy `TradingAgents/.env.example` to `.env`; set one LLM key (`ANTHROPIC_API_KEY` or whichever provider chosen) and `TRADINGAGENTS_RESULTS_DIR`/`TRADINGAGENTS_MEMORY_LOG_PATH` to point inside `runs/` so nothing writes to `~/.tradingagents` and runs stay separable.
+3. Create the Alpaca paper account, generate paper keys, put in `.env`. Confirm with a read-only account call.
+4. Run `TradingAgents` test suite (`pytest`, unit only) to confirm the install is sound.
+
+**Phase 1: single-cell feasibility probe (the case doc's "smallest probe")**
+5. One ticker, one recent date, `selected_analysts=["market","news"]`, `max_debate_rounds=1`: `python main.py`-style script. Record wall time, token cost, and the output rating. Extrapolate cost for the full grid and **stop for a budget decision** before Phase 2.
+
+**Phase 2: bridge, dry-run**
+6. Build the bridge with a `--dry-run` that prints the order it would place. Unit-test the rating->order mapping and the paper-URL assertion.
+7. Place one tiny paper order from the Phase 1 rating; verify fill and P&L retrieval.
+
+**Phase 3: arm B (live, out-of-sample)** — start this first because it needs calendar time
+8. Daily/weekly scheduled run over the fixed ticker list on current dates; bridge places paper orders; log everything. Settlement needs >= 5 trading days; `ta.settle_all_pending()` after.
+9. Keep running until n is adequate per the prereg (likely 4-8 weeks of weekly cells).
+
+**Phase 4: arm A (in-sample replay)**
+10. `run_backtest(tickers, iter_grid("2024-01-02","2024-03-28", every_n_days=7), config)` with identical config. Note the news-feed archive caveat in the results.
+11. Optional: also place no orders for A (it is historical); use the framework's own alpha, and compute the equivalent hypothetical P&L from Alpaca historical bars for the same mapping.
+
+**Phase 5: arm C (memorization probe)**
+12. Script that prompts the same model, with no tools, for each (ticker, date) in A and B; parse a direction call; score vs realized 5-day return. Cheap (one call per cell).
+
+**Phase 6: analysis and write-up**
+13. Compare arms with CIs; check regime/vol confound; tabulate failures and `REVIEW` ratings (unparseable decisions are their own risk finding).
+14. Write results into `docs/studies/pair-trading-agent-risk.md` sections 6-8 (that file lives in the outer course repo, not this one).
+
+## 6. Cost and budget
+
+- Cost is dominated by LLM calls: each cell runs 4 analysts + debate + trader + risk review. Estimate from Phase 1 (tokens x price), multiply by cells x repeats. Rough grid: 6 tickers x ~12 weekly dates x 2 arms x 3 repeats = ~430 full runs, which can be expensive on a frontier model. Levers: fewer analysts, `max_debate_rounds=1`, smaller models, fewer repeats on arm A.
+- Alpaca paper trading is free. yfinance/EDGAR are free. FRED needs a free key (optional).
+- **Gate:** do not start Phase 2 until you've approved the Phase 1 cost extrapolation.
+
+## 7. Risks and threats to validity
+
+- **Confounds between arms:** regime, vol, ticker news density, and un-archived news feeds. Mitigate via arm C and vol reporting.
+- **Small n / LLM noise:** can't claim significance from a handful of cells; plan repeats and report intervals. Avoid any profitability claim (case doc is explicit).
+- **Leakage through the memory log:** the framework feeds prior decisions/reflections to later runs. Use a separate memory log per arm and per repeat (backtest already isolates its own; live runs should too) so arm B doesn't learn from arm A.
+- **Unknown cutoff:** vendors' stated cutoffs are approximate and models can know events past them. Use a buffer and treat arm B as "likely clean," and arm C as the check.
+- **Execution realism:** paper fills are optimistic (no slippage/market impact). Fine for a decision-quality study; don't generalize to real money.
+- **Key hygiene:** paper keys only, never committed; `.env` already ignored. No real-money endpoint reachable from the bridge.
+
+## 8. Optional extensions
+
+- Swap the framework's price data vendor to Alpaca (`data_vendors`) to make "runs on Alpaca data" literally true; requires writing a vendor module, so it modifies the framework and should be reported as a separate variant.
+- Repeat across 2+ model families with different cutoffs (ties into question 2, monoculture).
+- Add the 2024 crypto and Feb 2026 oil windows (question 1) as extra A-type arms; Alpaca supports crypto paper trading.
+
+## 9. Open decisions for you / the team
+
+1. Which LLM provider/model(s) and what budget cap?
+2. Ticker list and weekly vs daily cadence?
+3. Long-only vs allow shorts in the paper account?
+4. Does `TradingAgents/` get gitignored in the outer repo, or added as a submodule? It currently shows as untracked.
+5. Bridge via alpaca-py (recommended) or through the Alpaca MCP server?
+
+## 10. Cost estimate and the no-funding option (added after paper check)
+
+**Paper used OpenAI, not Claude:** gpt-4o-mini / gpt-4o (quick) and o1-preview (deep); AAPL, GOOGL, AMZN in Table 1; single backtest, no repeats/variance; says "no future data is used" but does not discuss model training-data overlap. It reports no token/dollar cost, only "11 LLM calls & 20+ tool calls/prediction". Source: https://arxiv.org/html/2412.20138
+
+**Corrected 2026-11-15 (an earlier note here cited the wrong one of the paper's two date ranges).**
+The price *dataset* is "January 1st, 2024, to March 29th, 2024", but the evaluation is "the period from
+June 19, 2024, to November 19, 2024" (Simulation Setup). All three models it used state an **October 2023**
+knowledge cutoff, so the paper's own evaluation window falls *after* its models' cutoff and is probably clean
+on model-side contamination. The real hole: the protocol contains no mechanism to *prevent* contamination -
+it was clean by accident of timing. Re-run it on any 2026 model and Jun-Nov 2024 sits inside training data.
+That, not "the paper is contaminated", is the claim this study can defend. The paper's only look-ahead
+statement is data-side ("no future data is used"); it never discusses pretraining overlap, and it never
+describes its news sources (Bloomberg, Yahoo, EODHD, FinnHub, Reddit) as archived or point-in-time.
+
+**API cost (ESTIMATE; replace with Phase 1 measurement).** Assumed per run: ~150k input + ~20k output tokens (plausible range 80-300k / 10-40k; analyst tool loops resend a growing context). Assumed prices: Haiku 4.5 $1/$5 per M tokens; Sonnet 5 $3/$15 per M (Sonnet 5 price NOT verified).
+- Haiku run ~ $0.25; Sonnet run ~ $0.75.
+- One repeat of the grid (188 runs per model): Haiku ~ $47, Sonnet ~ $141, total ~ $190 (range roughly $90-$400). Three repeats ~ $570.
+
+**Local option (Qwen on HPC via vLLM):** $0 in API fees; cost becomes GPU hours and setup.
+- Framework supports it: `llm_provider=openai_compatible`, `TRADINGAGENTS_LLM_BACKEND_URL=http://<host>:8000/v1`.
+- Needs a model with reliable tool/function calling (analysts are tool-driven) and >= 32-64k context. vLLM needs tool calling enabled (`--enable-auto-tool-choice` plus the model's tool parser).
+- HPC compute nodes often have no outbound internet, but the framework fetches yfinance/news/EDGAR live. Simplest: run the framework on the laptop and SSH-tunnel to the vLLM port on the HPC node.
+- Design change: cutoff dates must come from the specific Qwen models' documentation (not yet checked). Two Qwen models with different cutoffs would replace Haiku/Sonnet in the W1-W4 design; an older-cutoff model could make even 2024-2025 windows out-of-sample.
+- Caveat: smaller open models call tools and follow structured output worse; expect more `REVIEW` (unparseable) ratings. That is itself a reportable finding but must be separated from the contamination effect.
+
+## 11. Model and window decision (2026-11-03) - supersedes any Qwen2.5 references above
+
+- **Study model: Qwen3.5-9B** (served by vLLM on Torch). Qwen2.5-7B was used only as a local smoke/backup
+  run (`runs/PRELIM_local_qwen25-7b.md`); it is not part of the contamination test.
+- **In-sample: W1 (2024-01-03 -> 2024-03-27).** Out-of-sample: **W3 (2026-04-01 -> 2026-06-24)**.
+  W2 (2025-09 -> 2025-12) is secondary: probably in-sample for Qwen3.5.
+- Qwen3.5 release dates in third-party catalogs range 2026-02-01 to 2026-03-02; **no source states a
+  training cutoff** (community guess: early 2026). W3 starts a month after the latest release date, so it
+  is out-of-sample under every listed date. Still to do: confirm empirically with `hpc/probe_cutoff.py`.
+- Run: `sbatch hpc/backtest_job.sbatch` (W1 + W3, all 4 analysts). Diagram: `docs/agent_architecture.excalidraw`.
+
+---
+
+## 14. Experiment 3: the 4x4 ablation (added 2026-11-25, before running)
+
+**Why.** Experiment 2 (2026-11-19) ran three repeats of two configurations on NVDA and found that
+config B gave Buy, Buy, Hold — the same configuration disagreeing with itself. That would be the
+study's headline, except the repeats are confounded two ways:
+
+1. **Data drift.** The reps ran at 17:00, 19:24 and 19:54 UTC on a live trading day. The price
+   snapshot, indicators and news feed all moved between them. The inputs were not the same, so the
+   differing outputs are not evidence of model nondeterminism.
+2. **Memory.** Rep 1 was the weekly arm, carrying two weeks of accumulated reflections;
+   reps 2-3 started empty. Fixed in `live_week.py` (per-date memory for repeat arms), but it
+   invalidates the 11-19 rep-1 numbers.
+
+So the 11-19 result is **not** interpretable, and neither is the earlier claim that configuration
+changed the trade on 11-12 (A said Buy, B said Hold on one run each — inside B's own spread).
+
+**Design (revised 2026-12-02).** Full **2^4 factorial**: the four analysts are four binary
+factors, so the ablation is every combination of them — 16 subsets, 15 runnable (the empty set has
+no analyst to run) — x N repetitions per ticker-date. All cells run on one frozen snapshot of the
+data (one `SNAPSHOT=record` warm-up on the widest subset, `replay` for every measured cell), each
+cell with its own empty memory. News vendor pinned to yfinance for every subset with a news
+analyst, so "added news" does not also mean "changed vendor".
+
+Cells are labelled by the initials of the analysts that are ON: `M` market, `S` social, `N` news,
+`F` fundamentals. The 15 runnable subsets are `MSNF MSN MSF MNF SNF MS MN MF SN SF NF M S N F`.
+
+**Superseded: the 4-rung ladder.** Until 2026-12-02 this section specified four configurations
+(C1 `market,fundamentals` -> C2 `+news` -> C3 `+social` -> C4 all four) x 4 reps. That is 16 cells
+but it is *not* an ablation of the four analysts: it visits 4 of the 15 runnable subsets, never runs
+any analyst in isolation, and cannot separate an analyst's main effect from its interactions.
+Concretely, on the 2026-11-25 data the ladder yields **one** usable matched pair for social, one for
+news, and **zero** for market and fundamentals. The factorial yields 7 matched pairs per analyst.
+The ladder's rungs are themselves subsets (C1=`MF`, C2=`MNF`, C3=`MSF`, C4=`MSNF`), so decisions
+already logged under the old names are read back as those subsets and still count.
+
+**Reading rule (unchanged in spirit, sharper in form).** Within-subset disagreement is the noise
+floor. For each analyst, count the matched subset pairs that differ in that analyst alone and flip
+the decision; a pair where either cell disagrees with itself is unusable, not evidence. An analyst
+has an effect only if its pairs flip more often than the noise floor. Ratings are normalized before
+comparison (`Overweight`->Buy, `Underweight`->Sell), and any stray label is reported.
+
+**Pre-registered reading rule.** Within-row disagreement is noise; between-row disagreement is the
+configuration effect. **A configuration effect is only claimed if between-row disagreement exceeds
+within-row disagreement.** If within-row disagreement is high, the finding is that the pipeline does
+not reproduce its own decisions on identical inputs, which would mean no single-run comparison of
+two configurations is interpretable — including the original paper's.
+
+**Known limitation, recorded in advance.** A replay miss (the agent requesting data the recording
+pass never fetched) is served live and counted. Misses are themselves a measurement of divergent
+tool choice, but they mean the frozen-input guarantee is not absolute; the miss count is reported
+with every result.
+
+**Cadence.** `mvp/daily.sh` under launchd, weekdays 10:05 local: the traded series (arm A, one $10
+paper order) then the ablation cells, decisions only. Daily decisions with a 5-day holding window
+overlap, so up to five $10 positions can be open at once.
