@@ -1,0 +1,3 @@
+[submodule "TradingAgents"]
+	path = trading-agent-risks/TradingAgents
+	url = https://github.com/TauricResearch/TradingAgents.git

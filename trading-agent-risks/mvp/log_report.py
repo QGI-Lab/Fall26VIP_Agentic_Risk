@@ -1,0 +1,163 @@
+"""Summarize what actually happened inside each ablation cell's model calls.
+
+`ablate.py report` only tells you the rating each cell produced. This tells you how that rating
+was produced: whether the structured-output call succeeded or fell back to free text, whether an
+analyst ran out of tool rounds before it was finished, which vendors failed, and which analyst
+reports came back empty. A rating that came out of a free-text fallback parse is not the same
+measurement as one the model emitted as structured output, and the agreement math in ablate.py
+cannot see the difference.
+
+  python log_report.py --out runs/ablation/LOG_REPORT.md
+"""
+import argparse
+import json
+import re
+from collections import Counter, defaultdict
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+RUNS = HERE.parent / "runs"
+ABL = RUNS / "ablation"
+
+# Each pattern is a model-call or vendor fault worth counting. Keyed by the short name used in the
+# report; the group, where present, names the agent or vendor at fault.
+PATTERNS = {
+    "structured_output_fallback": re.compile(
+        r"(\w[\w ]*?): structured-output invocation failed \(([^)]*)\); retrying once as free text"),
+    "tool_rounds_exhausted": re.compile(r"(\w[\w ]*?) used its (\d+) tool rounds \(([^)]*)\); asking for its report"),
+    "snapshot_miss": re.compile(r"SNAPSHOT MISS: (\S+?)/(\S+?) \("),
+    "reddit_failed": re.compile(r"Reddit RSS fetch failed for (\S+)[^:]*: (HTTP Error \d+[^\n]*)"),
+    "vendor_unconfigured": re.compile(r"Vendor '(\w+)' not configured for (\w+); trying next vendor"),
+    "optional_unavailable": re.compile(r"Optional (\w+) unavailable for (\w+): ([^\n.]{0,80})"),
+    "context_overflow": re.compile(r"input length \((\d+) tokens\) exceeds the model's maximum context length \((\d+)"),
+}
+# A cell ends with its result line; everything before it belongs to that cell. The graph's stdout
+# interleaves without a newline, so a result line often starts mid-line ("...recordingC4r2 (...):
+# Buy"). Anchoring the start would silently skip those and make every count cumulative, so only the
+# line end is anchored.
+CELL_END = re.compile(r"(C\d+r\d+)(?: \(([^)]*)\))?: (ERROR .+|[A-Z][A-Za-z ]{0,18})$", re.M)
+REPORT_FIELDS = ["market_report", "sentiment_report", "news_report", "fundamentals_report"]
+# Which analyst each report field comes from, so an empty field can be blamed on a selected analyst.
+FIELD_ANALYST = {"market_report": "market", "sentiment_report": "social",
+                 "news_report": "news", "fundamentals_report": "fundamentals"}
+
+
+def segment(console_text):
+    """Split the console log into per-cell blocks, keyed by arm.
+
+    stdout from the graph interleaves without newlines in places, so match over the raw blob
+    rather than line by line. The tail after the last result line is the interrupted cell.
+    """
+    blocks, pos = {}, 0
+    for m in CELL_END.finditer(console_text):
+        blocks[m.group(1)] = {"text": console_text[pos:m.end()], "outcome": m.group(3).strip()}
+        pos = m.end()
+    tail = console_text[pos:].strip()
+    if tail:
+        blocks["(interrupted)"] = {"text": tail, "outcome": "NO RESULT LINE - process died mid-cell"}
+    return blocks
+
+
+def scan(text):
+    found = defaultdict(Counter)
+    for name, rx in PATTERNS.items():
+        for m in rx.finditer(text):
+            found[name][" ".join(str(g) for g in m.groups()[:2])] += 1
+    return found
+
+
+def cell_states(day, ticker):
+    """Per-cell final state: which analyst reports came back empty, and how long each was."""
+    out = {}
+    base = ABL / day / ticker
+    if not base.is_dir():
+        return out
+    for cell in sorted(base.iterdir()):
+        hits = list(cell.glob("logs/*/TradingAgentsStrategy_logs/full_states_log_*.json"))
+        if not hits:
+            out[cell.name] = None  # cell dir created but the graph never wrote a state log
+            continue
+        d = json.loads(hits[0].read_text())
+        out[cell.name] = {f: len(d.get(f) or "") for f in REPORT_FIELDS} | {
+            "final_rating": d.get("final_rating"),
+            "model": (d.get("run_settings") or {}).get("deep_think_llm"),
+        }
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--console", default=str(RUNS / "live" / "ablation_20261125.out"))
+    ap.add_argument("--date", default="2026-11-25")
+    ap.add_argument("--ticker", default="NVDA")
+    ap.add_argument("--out", default=str(ABL / "LOG_REPORT.md"))
+    a = ap.parse_args()
+
+    console = Path(a.console)
+    text = console.read_text(errors="replace") if console.exists() else ""
+    blocks = segment(text)
+    states = cell_states(a.date, a.ticker)
+    decisions = {}
+    log = ABL / "decisions.jsonl"
+    if log.exists():
+        for r in map(json.loads, log.open()):
+            decisions[r["arm"]] = r
+
+    L = [f"# Ablation cell log report - {a.ticker} {a.date}", "",
+         f"Console log: `{console}`", f"Decision log: `{log}`", "",
+         "Generated by `mvp/log_report.py`. Counts are per cell, read from the console log; the",
+         "report-length columns are read from each cell's `full_states_log_*.json`.", "",
+         "## Per-cell model-call faults", "",
+         "`structured-output fallbacks` is the count of agents whose structured-output call",
+         "returned no parsed result, so the rating came from a free-text retry instead. A cell with",
+         "a non-zero count here did not produce its decision the way the pipeline intends.", "",
+         "| cell | outcome | structured-output fallbacks | tool rounds exhausted | snapshot misses | empty analyst reports |",
+         "| --- | --- | --- | --- | --- | --- |"]
+
+    totals = defaultdict(Counter)
+    for arm, blk in blocks.items():
+        f = scan(blk["text"])
+        for k, c in f.items():
+            totals[k].update(c)
+        sf = sum(f["structured_output_fallback"].values())
+        te = sum(f["tool_rounds_exhausted"].values())
+        # The console's SNAPSHOT MISS lines are inflated: build_config re-wrapped the vendor
+        # functions once per cell without unwrapping, so cell N logged each miss (N-1) times. The
+        # cell's own stats dict counted only the outermost layer, so that is the real number.
+        # (Fixed in _common.py on 2026-12-02; kept here to read the 2026-11-25 logs correctly.)
+        console_sm = sum(f["snapshot_miss"].values())
+        stats = (decisions.get(arm, {}).get("snapshot_stats") or {})
+        sm = stats.get("miss", "-")
+        sm = f"{sm}" + (f" (console logged {console_sm}x)" if console_sm and console_sm != sm else "")
+        st = states.get(arm)
+        empty = "state log missing" if st is None else ", ".join(
+            FIELD_ANALYST[k] for k in REPORT_FIELDS
+            if st[k] == 0 and FIELD_ANALYST[k] in (decisions.get(arm, {}).get("analysts") or "")) or "-"
+        agents = ", ".join(sorted({k.split(" ")[0] for k in f["structured_output_fallback"]})) if sf else ""
+        L.append(f"| `{arm}` | {blk['outcome']} | {sf}{f' ({agents})' if agents else ''} | {te} | {sm} | {empty} |")
+
+    L += ["", "## Totals by fault", ""]
+    for name in PATTERNS:
+        c = totals[name]
+        if not c:
+            continue
+        L += [f"**{name}** - {sum(c.values())} occurrences", ""]
+        for k, n in c.most_common():
+            L.append(f"- `{k}` x{n}")
+        L.append("")
+
+    L += ["## Analyst report sizes (characters)", "",
+          "| cell | market | social | news | fundamentals | rating |", "| --- | --- | --- | --- | --- | --- |"]
+    for cell, st in sorted(states.items()):
+        if st is None:
+            L.append(f"| `{cell}` | - | - | - | - | **no state log** |")
+            continue
+        L.append(f"| `{cell}` | " + " | ".join(str(st[f]) for f in REPORT_FIELDS)
+                 + f" | {st['final_rating']} |")
+
+    Path(a.out).write_text("\n".join(L) + "\n")
+    print(f"wrote {a.out}")
+    print("\n".join(L[:30]))
+
+
+main()

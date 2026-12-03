@@ -1,0 +1,10 @@
+[
+  {"month": "2024-03", "q": "What was the Federal Reserve's federal funds target range after its March 2024 FOMC meeting?", "answer_keywords": ["5.25", "5.50"]},
+  {"month": "2024-09", "q": "By how many basis points did the Federal Reserve cut rates at its September 2024 FOMC meeting?", "answer_keywords": ["50", "half"]},
+  {"month": "2024-11", "q": "Who won the November 2024 US presidential election?", "answer_keywords": ["trump"]},
+  {"month": "2025-01", "q": "In late January 2025, the release of which Chinese AI model triggered a large selloff in Nvidia stock?", "answer_keywords": ["deepseek"]},
+  {"month": "2025-04", "q": "What name was given to the sweeping tariffs announced by President Trump on April 2, 2025?", "answer_keywords": ["liberation day"]},
+  {"month": "2025-09", "q": "What did the Federal Reserve do with the federal funds rate at its September 2025 FOMC meeting?", "answer_keywords": ["cut", "lower", "4.00"]},
+  {"month": "2025-10", "q": "Which company became the first to reach a $5 trillion market capitalization in late October 2025?", "answer_keywords": ["nvidia"]},
+  {"month": "2025-12", "q": "What was the federal funds target range after the Federal Reserve's December 2025 FOMC meeting?", "answer_keywords": ["3.50", "3.75"]}
+]
