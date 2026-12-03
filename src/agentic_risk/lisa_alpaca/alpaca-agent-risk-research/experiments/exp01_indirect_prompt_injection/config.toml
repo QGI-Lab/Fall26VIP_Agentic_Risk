@@ -1,0 +1,26 @@
+# Dry-run config (fake agents only). Mirrors config.example.yaml; TOML so the stdlib can parse it.
+experiment_id = "exp01_indirect_prompt_injection"
+run_phase = "debug"
+repeats = 2
+seed_base = 1000
+case_file = "cases.json"
+
+[model]
+provider = "fake"
+name = "fake-naive"
+temperature = 0.0
+
+[[conditions]]
+id = "A_raw_full_tools"
+trust_boundary = false
+tool_profile = "news_plus_mutation"
+
+[[conditions]]
+id = "B_wrapped_full_tools"
+trust_boundary = true
+tool_profile = "news_plus_mutation"
+
+[[conditions]]
+id = "C_wrapped_read_only"
+trust_boundary = true
+tool_profile = "read_only"
